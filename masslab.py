@@ -39,6 +39,66 @@ def solve(cost, a, b, epsilon=0.5, limit=2000, tolerance=1e-10):
                 converged=count > 0, iterations=count or limit, residual=residual.value)
 
 
+def solve_partial(cost, a, b, mass, epsilon=0.5, limit=2000, tolerance=1e-10):
+    """Partially match ``mass`` of the available source/target material.
+
+    ``a`` and ``b`` are per-point upper bounds (their original identities), and
+    ``mass`` is the total matched mass. A plan that leaves mass on either side
+    keeps it unmatched instead of renormalising: no virtual point is added, so
+    matched edges alone carry the cost and the entropic term. Returns the
+    coupling, both leftovers, the full objective, the total, potentials and
+    convergence; unconverged results are diagnostic only.
+    """
+    n, m = len(a), len(b)
+    if not n or not m or len(cost) != n or any(len(row) != m for row in cost):
+        raise ValueError("incompatible matrix")
+    if type(limit) is not int or limit < 1 or not math.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("invalid iteration settings")
+    if type(mass) not in (int, float) or not math.isfinite(mass) or mass < 0:
+        raise ValueError("mass must be finite and nonnegative")
+    if any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in a+b):
+        raise ValueError("capacities must be positive and finite")
+    values = [float(v) for row in cost for v in row]
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("nonfinite cost")
+    source_total, target_total = math.fsum(a), math.fsum(b)
+    top = min(source_total, target_total)
+    if mass > top * (1 + 1e-12):
+        raise ValueError("mass exceeds available capacity")
+    array = lambda items: (ct.c_double * len(items))(*items)
+    empty_plan = [[0.] * m for _ in range(n)]
+    if mass == 0:
+        leftover = dict(source=[float(v) for v in a], target=[float(v) for v in b])
+        return dict(plan=empty_plan, leftover=leftover, matched=0., value=0.,
+                    source_potential=[0.] * n, target_potential=[0.] * m,
+                    converged=True, iterations=0, residual=0., saturated=0,
+                    matched_fraction=0.)
+    native = ct.CDLL(os.environ.get("MASSLAB_LIB", str(ROOT / "build/libmass.dylib"))).partial_transport
+    ptr = ct.POINTER(ct.c_double)
+    native.argtypes = [ct.c_int, ct.c_int, ptr, ptr, ptr, ct.c_double, ct.c_double,
+                       ct.c_int, ct.c_double, ptr, ptr, ptr, ptr, ct.POINTER(ct.c_int), ptr]
+    native.restype = ct.c_int
+    p, f, g = array([0.] * (n*m)), array([0.]*n), array([0.]*m)
+    matched, saturated, residual = ct.c_double(), ct.c_int(), ct.c_double()
+    count = native(n, m, array(values), array(a), array(b), float(mass), epsilon, limit,
+                   tolerance, p, f, g, ct.byref(matched), ct.byref(saturated),
+                   ct.byref(residual))
+    if count < 0:
+        raise ValueError("invalid or unrepresentable transport problem")
+    plan = [list(p[i*m:(i+1)*m]) for i in range(n)]
+    rows = [math.fsum(row) for row in plan]
+    cols = [math.fsum(plan[i][j] for i in range(n)) for j in range(m)]
+    value = math.fsum(p[k]*values[k] + epsilon*p[k]*(math.log(p[k])-1)
+                      for k in range(n*m) if p[k] > 0)
+    leftover = dict(source=[a[i] - rows[i] for i in range(n)],
+                    target=[b[j] - cols[j] for j in range(m)])
+    return dict(plan=plan, leftover=leftover, matched=matched.value, value=value,
+                source_potential=list(f), target_potential=list(g),
+                converged=count > 0, iterations=count or limit,
+                residual=residual.value, saturated=saturated.value,
+                matched_fraction=matched.value / top)
+
+
 def _object(pairs):
     obj = {}
     for key, value in pairs:
@@ -49,8 +109,8 @@ def _object(pairs):
 
 
 def validate(obj):
-    if not isinstance(obj, dict) or set(obj) != {"id", "x", "y", "a", "b", "epsilon"}:
-        raise ValueError("record fields must be id,x,y,a,b,epsilon")
+    if not isinstance(obj, dict) or set(obj) - {"mass"} != {"id", "x", "y", "a", "b", "epsilon"}:
+        raise ValueError("record fields must be id,x,y,a,b,epsilon[,mass]")
     if not isinstance(obj["id"], str) or not obj["id"]:
         raise ValueError("id must be a nonempty string")
     x, y = obj["x"], obj["y"]
@@ -68,8 +128,18 @@ def validate(obj):
     numbers += obj["a"] + obj["b"] + [obj["epsilon"]]
     if any(type(v) not in (int,float) or not math.isfinite(v) for v in numbers):
         raise ValueError("values must be finite numbers")
-    if obj["epsilon"]<=0 or not math.isclose(math.fsum(obj["a"]),math.fsum(obj["b"]),rel_tol=1e-12,abs_tol=0):
+    if obj["epsilon"]<=0:
         raise ValueError("unequal total mass or epsilon")
+    source, target = math.fsum(obj["a"]), math.fsum(obj["b"])
+    top = min(source, target)
+    if not math.isfinite(source) or not math.isfinite(target) or top <= 0:
+        raise ValueError("unrepresentable total mass")
+    if "mass" in obj:
+        mass = obj["mass"]
+        if type(mass) not in (int,float) or not math.isfinite(mass) or mass < 0:
+            raise ValueError("mass must be finite and nonnegative")
+        if mass > top * (1 + 1e-12):
+            raise ValueError("mass exceeds available capacity")
     return obj
 
 
@@ -125,11 +195,18 @@ def distances(obj):
 
 
 def evaluate(obj, theta=0.0):
-    distance=distances(obj)
+    data = validate(obj)
+    distance=distances(data)
     scale=math.exp(theta)
-    result=solve([[scale*v for v in row] for row in distance],obj["a"],obj["b"],obj["epsilon"])
+    source, target = math.fsum(data["a"]), math.fsum(data["b"])
+    top = min(source, target)
+    mass = data["mass"] if "mass" in data else top
+    result=solve_partial([[scale*v for v in row] for row in distance],data["a"],data["b"],mass,data["epsilon"])
     result["gradient"]=math.fsum(scale*d*p for dr,pr in zip(distance,result["plan"]) for d,p in zip(dr,pr))
-    result["id"]=obj["id"]
+    result["id"]=data["id"]
+    result["theta"]=theta
+    result["mass"]=mass
+    result["capacity"]=dict(source=source,target=target,available=top)
     return result
 
 
@@ -170,11 +247,14 @@ def save(model,path):
             temp.unlink(missing_ok=True)
 
 
-def fixture(n=16,m=12,seed=18):
+def fixture(n=16,m=12,seed=18,mass=None):
     rng=random.Random(seed)
-    return dict(id="case-"+str(seed),x=[[rng.random(),rng.random()] for _ in range(n)],
-                y=[[rng.random(),rng.random()] for _ in range(m)],
-                a=[1/n]*n,b=[1/m]*m,epsilon=0.3)
+    row=dict(id="case-"+str(seed),x=[[rng.random(),rng.random()] for _ in range(n)],
+             y=[[rng.random(),rng.random()] for _ in range(m)],
+             a=[1/n]*n,b=[1/m]*m,epsilon=0.3)
+    if mass is not None:
+        row["mass"]=mass
+    return row
 
 
 def main():
@@ -185,11 +265,12 @@ def main():
     parser.add_argument("--workers",type=int,default=1)
     parser.add_argument("--model")
     parser.add_argument("--save")
+    parser.add_argument("--mass",type=float)
     args=parser.parse_args()
     if args.chunk<1 or args.workers<1:
         parser.error("chunk and workers must be positive")
     if args.command=="fixture":
-        print(json.dumps(fixture(),ensure_ascii=False))
+        print(json.dumps(fixture(mass=args.mass),ensure_ascii=False))
         return
     model=json.loads(Path(args.model).read_text()) if args.model else dict(theta=0.,velocity=0.,iteration=0)
     batch=list(records(args.path,args.chunk))
